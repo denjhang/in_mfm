@@ -72,7 +72,13 @@ static int decode_wave(MFM *m,Wave *w,Resampler *res) {
                 s=clamp(s+(c&8?-d:d),-32768,32767);
                 step=clamp(step*mult[c&7]>>8,127,24576);
             } else {
+#ifdef MFM_LISTENING
+                /* A reconstructed peak between two ADPCM samples may
+                   exceed int16. Keep it until the stereo gain stage. */
+                s=clamp((int)interpolate(h,factor),-262144,262143);
+#else
                 s=clamp((int)interpolate(h,factor),-32768,32767);
+#endif
                 s=((s*4095)/4096*4095)/4096;
                 h[2]=h[1]; h[1]=h[0]; h[0]=0;
                 if (!(i%factor)) {

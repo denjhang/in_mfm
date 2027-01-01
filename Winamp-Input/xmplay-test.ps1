@@ -6,6 +6,8 @@ $null=New-Item -ItemType Directory -Path "$root\Plugins" -Force
 Copy-Item -LiteralPath "$PlayerDir\xmplay.exe" -Destination $root
 $dll=if ($Installed) { "$PlayerDir\Plugins\in_mfm.dll" } else { "$PSScriptRoot\build\in_mfm.dll" }
 Copy-Item -LiteralPath $dll -Destination "$root\Plugins"
+$config=[IO.Path]::ChangeExtension($dll,'.ini')
+if (Test-Path -LiteralPath $config) { Copy-Item -LiteralPath $config -Destination "$root\Plugins" }
 Write-Output (Get-FileHash -LiteralPath "$root\Plugins\in_mfm.dll").Hash
 @'
 [XMPlay]

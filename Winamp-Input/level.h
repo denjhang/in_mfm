@@ -14,6 +14,8 @@ typedef struct {
     double desired, program, limiter;
 } Level;
 
+static double output_trim=1.0;
+
 static double weight(KFilter *f,double x) {
     /* K weighting at 44100 Hz. Two transposed direct-form II sections. */
     double y=1.530841230050348*x+f->a;
@@ -112,7 +114,7 @@ static void emit_block(Level *s,short *pcm) {
     for (int i=0;i<MFM_FRAMES;++i) {
         g+=slope;
         for (int ch=0;ch<2;++ch) {
-            double v=mix[2*i+ch]*(g/512.);
+            double v=mix[2*i+ch]*(g*output_trim/512.);
             pcm[2*i+ch]=(short)(v+(v<0?-0.5:0.5));
         }
     }

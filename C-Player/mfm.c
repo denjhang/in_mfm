@@ -112,7 +112,11 @@ int mfm_render(MFM *m,int16_t pcm[256],int32_t *mix) {
         }
         for (int j=0;j<2;j++) {
             int k=i+j;
+#ifdef MFM_LISTENING
+            I32 s=guard_bus(out[k]+wave[j]*64);
+#else
             I32 s=(I32)((out[k]+wave[j])*64);
+#endif
             if (mix) mix[k]=s;
             int value=s<0?-(int)((-(I64)s)>>9):(int)(((I64)s*32767)>>24);
             pcm[k]=(I16)clamp(value,-32768,32767);

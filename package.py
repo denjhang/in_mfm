@@ -6,7 +6,7 @@ import argparse
 import csv
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.1.0'
+VERSION = '1.1.1'
 
 
 def package(out):
@@ -20,7 +20,7 @@ def package(out):
         raise ValueError('DLL differs from the measured release build')
     with (ROOT / 'tests/levels.csv').open(encoding='ascii') as f:
         rows = list(csv.DictReader(f))
-    if len({row['source_sha256'] for row in rows}) != 541 or any(
+    if len({row['source_sha256'] for row in rows}) != 572 or any(
             not int(r['sample_peak']) or int(r['clipped_samples']) for r in rows):
         raise ValueError('Incomplete test data')
     out.mkdir(parents=True, exist_ok=False)

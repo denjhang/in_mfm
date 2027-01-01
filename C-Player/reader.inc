@@ -121,6 +121,39 @@ static int schedule(MFM *m,Track t[],int num,int tb) {
     return 1;
 }
 
+/* Early single-clip exports use a four-byte trigger and fixed control
+   records. Treat them as one-shots only when the entire layout matches.
+   In particular, FF DE/DF are not accepted in ordinary score tracks. */
+static int clip_layout(const MFM *m,const Track t[4],const Byte *header,size_t size) {
+    static const Byte trigger[]={6,127,0,63,0,255,191,106};
+    static const Byte empty[]={255,255,177,0};
+    static const Byte setup[]={192,209,210,209,210,209,210,209,210,211,212};
+    if (m->nwaves!=1 || !m->note_profile || be32(header+4)!=size-8 ||
+        memcmp(m->waves[0].encoded,"\x00\x05\x00",3)) return 0;
+    const Byte *p=t[0].p-1;
+    size_t len=(size_t)(t[0].end-p);
+    if (len<sizeof trigger || memcmp(p,trigger,sizeof trigger)) return 0;
+    if (be16(header+8)==1) {
+        if (len!=8 && !(len==12 && !memcmp(p+8,"\x30\xff\xde\x00",4))) return 0;
+    } else if (be16(header+8)==256) {
+        if (len!=56 || memcmp(p+52,empty,4)) return 0;
+        for (size_t i=0;i<sizeof setup;i++) {
+            const Byte *q=p+8+4*i;
+            if (q[0] || q[1]!=255 || q[2]!=setup[i]) return 0;
+        }
+    } else return 0;
+    for (int i=1;i<4;i++) {
+        p=t[i].p-1;
+        len=(size_t)(t[i].end-p);
+        if (len==4 && !memcmp(p,empty,4)) continue;
+        if (i!=1 || (len&3)) return 0;
+        for (size_t j=0;j<len;j+=4)
+            if (p[j]!=96 || p[j+1]!=255 || p[j+2]!=(j+4==len?223:222) || p[j+3])
+                return 0;
+    }
+    return 1;
+}
+
 /* The outer size is advisory on GD. All nested lengths must fit exactly. */
 static int read_file(MFM *m,const Byte *d,size_t size) {
     if (!d || size<14 || size>1048576 || memcmp(d,"mfmp",4) || d[8]>1)
@@ -172,7 +205,20 @@ static int read_file(MFM *m,const Byte *d,size_t size) {
         pos=end;
     }
     if (pos!=(int)size || !nt || (!note && !seen)) return fail(m,"bad block layout");
-    int ok=schedule(m,t,nt,tb);
+    int ok;
+    if (nt==4 && !m->custom && clip_layout(m,t,d,size)) {
+        /* The clip determines playback length. The auxiliary marker
+           count is not reliable for timings, even on the short exports. */
+        Resampler res={1.0,{{0}}};
+        ok=decode_wave(m,&m->waves[0],&res);
+        if (ok) {
+            Event e={0,WAVE,0,0,126};
+            m->blocks=(m->waves[0].count+MFM_FRAMES-1)/MFM_FRAMES;
+            ok=append(m,e);
+        }
+    } else {
+        ok=schedule(m,t,nt,tb);
+    }
     for (int j=0;j<m->nwaves;j++) m->waves[j].encoded=NULL;
     return ok;
 }

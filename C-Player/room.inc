@@ -21,7 +21,11 @@ static const Room room[]={
 };
 struct Reverb {
     int preset, pos[8], history[2][4];
+#ifdef MFM_LISTENING
+    I32 delay[ROOM_SAMPLES];
+#else
     I16 delay[ROOM_SAMPLES];
+#endif
 };
 static void set_room(Reverb *r,int preset) {
     if (r->preset==preset) return;
@@ -39,9 +43,16 @@ static void process_room(Reverb *r,I32 *out) {
             r->pos[j]=k+1<a->end[j]?k+1:(j?a->end[j-1]:0);
             /* Read and overwrite the same slot for a full N-sample delay.
                Truncation toward zero lets quiet feedback die away. */
+#ifdef MFM_LISTENING
+            int v=r->delay[k];
+            I64 fb=(I64)v*a->feedback[j]/32768;
+            avg+=v;
+            r->delay[k]=guard_bus(src[(j^(j>>1))&1]+fb);
+#else
             int v=r->delay[k], fb=v*a->feedback[j]/32768;
             avg+=v;
             r->delay[k]=(I16)clamp(src[(j^(j>>1))&1]+fb,-32768,32767);
+#endif
         }
         int *h=r->history[ch];
         h[0]=h[1]; h[1]=h[2]; h[2]=h[3]; h[3]=avg/4;
@@ -50,8 +61,12 @@ static void process_room(Reverb *r,I32 *out) {
         h=r->history[1-ch];
         /* Cubic Lagrange interpolation at x=1.5 for knots 0,1,2,3.
            Both channels then represent the wet signal four frames ago. */
-        wet[1-ch]=(9*(h[1]+h[2])-(h[0]+h[3]))/16;
+        wet[1-ch]=(int)((9LL*(h[1]+h[2])-(h[0]+h[3]))/16);
         for (int j=0;j<2;j++)
+#ifdef MFM_LISTENING
+            src[j]=guard_bus(((I64)a->dry*src[j]+(I64)a->wet*wet[j])>>14);
+#else
             src[j]=clamp((a->dry*src[j]+a->wet*wet[j])>>14,-32768,32767);
+#endif
     }
 }

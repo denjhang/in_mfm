@@ -33,12 +33,28 @@ static void report(const char *event, unsigned value) {
         if (n>0) WriteFile(diagnostic,line,(DWORD)n,&wrote,NULL);
     }
 }
+/* Optional trim for hosts with boost EQ after the input plugin. Resolve
+   beside this DLL, independently of the host's process working directory. */
+static double headroom(void) {
+    HMODULE module=NULL;
+    wchar_t file[MAX_PATH];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(const void *)&mod,&module)) return 1.0;
+    DWORD n=GetModuleFileNameW(module,file,MAX_PATH);
+    if (n<5 || n>=MAX_PATH || _wcsicmp(file+n-4,L".dll")) return 1.0;
+    memcpy(file+n-4,L".ini",5*sizeof(wchar_t));
+    UINT db=GetPrivateProfileIntW(L"Playback",L"HeadroomDB",0,file);
+    report("headroom",db<=18?db:0);
+    return db<=18?pow(10.0,-(double)db/20.):1.0;
+}
 static void init(void) {
     wchar_t flag[2];
     HANDLE h=GetStdHandle(STD_ERROR_HANDLE);
     if (GetEnvironmentVariableW(L"IN_MFM_TEST_PIPE",flag,2)==1 &&
         flag[0]==L'1' && GetFileType(h)==FILE_TYPE_PIPE) diagnostic=h;
     report("init",INPUT_VERSION);
+    output_trim=headroom();
 }
 
 static int millis(uint32_t frames) {
@@ -107,8 +123,8 @@ static void file_info(const wchar_t *path,wchar_t *title,int *length) {
     release(&s);
 }
 static void about(HWND parent) {
-    MessageBoxW(parent,L"in_mfm 1.1.0 / C-Player\nMFMP (.mfm, .mfmp)\n44.1 kHz, 16-bit stereo\nProcedural instruments",
-                L"MFM Input 1.1",MB_OK|MB_ICONINFORMATION);
+    MessageBoxW(parent,L"in_mfm 1.1.1 / C-Player\nMFMP (.mfm, .mfmp)\n44.1 kHz, 16-bit stereo\nProcedural instruments",
+                L"MFM Input 1.1.1",MB_OK|MB_ICONINFORMATION);
 }
 static int info_box(const wchar_t *path,HWND parent) {
     wchar_t title[TITLE_CAP], text[384];
@@ -319,7 +335,7 @@ static int play(const wchar_t *path) {
 }
 
 static In_Module mod={
-    .version=INPUT_VERSION, .description="MFMP Input v1.1.0 (procedural)",
+    .version=INPUT_VERSION, .description="MFMP Input v1.1.1 (procedural)",
     .FileExtensions="mfm;mfmp\0MFMP audio (*.mfm;*.mfmp)\0",
     .is_seekable=1, .UsesOutputPlug=1,
     .Config=about, .About=about, .Init=init, .Quit=stop,

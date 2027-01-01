@@ -53,7 +53,41 @@ static void check_pan(void) {
     puts("Pan OK: no level jump on repeated center pan");
 }
 
+/* A self-contained 4.5 s clip exceeds the usual synthesis postroll. */
+static void check_clip(void) {
+    static const uint8_t header[]={
+        'm','f','m','p',0,0,0,0,0,1,0,5,0,8,'n','o','t','e',0,2,0,1,
+        'w','a','v','e',0,0,0x46,0x59,0,1,0,0,0x46,0x53,0,5,0
+    };
+    static const uint8_t tracks[]={
+        't','r','a','c',0,0,0,8,6,127,0,63,0,255,191,106,
+        't','r','a','c',0,0,0,8,96,255,222,0,96,255,223,0,
+        't','r','a','c',0,0,0,4,255,255,177,0,
+        't','r','a','c',0,0,0,4,255,255,177,0
+    };
+    uint8_t data[sizeof header+18000+sizeof tracks];
+    memcpy(data,header,sizeof header);
+    data[6]=(uint8_t)((sizeof data-8)>>8);
+    data[7]=(uint8_t)((sizeof data-8)&255);
+    for (int i=0;i<18000;i++) data[sizeof header+i]=(uint8_t)(i&1?0xbb:0x33);
+    memcpy(data+sizeof header+18000,tracks,sizeof tracks);
+    MFM *m=mfm_open(data,sizeof data,NULL);
+    assert(m && mfm_total_frames(m)==198528);
+    int16_t pcm[256];
+    int frames=0,last=0;
+    while (mfm_render(m,pcm,NULL)==128) {
+        for (int i=0;i<256;i++) if (pcm[i]) last=frames+i/2;
+        frames+=128;
+    }
+    assert(!mfm_error(m) && frames==198528 && last>=198322 && last<198450);
+    mfm_close(m);
+    data[sizeof header+18000+30]=222;
+    assert(!mfm_open(data,sizeof data,NULL));
+    puts("Single-clip duration, tail and invalid auxiliary record OK");
+}
+
 int main(void) {
+    check_clip();
     check_programs();
     check_pan();
     uint8_t test[]={
