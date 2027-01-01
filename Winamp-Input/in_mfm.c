@@ -25,10 +25,10 @@ static HANDLE diagnostic;
 
 /* The isolated test host can opt into counters on its inherited stderr pipe.
    No paths, samples, disk log, or process-wide configuration changes. */
-static void report(const char *event, unsigned value) {
+static void report(const char *event, uint64_t value) {
     if (diagnostic) {
         char line[80];
-        int n=sprintf_s(line,sizeof line,"in_mfm %s %u\n",event,value);
+        int n=sprintf_s(line,sizeof line,"in_mfm %s %llu\n",event,value);
         DWORD wrote;
         if (n>0) WriteFile(diagnostic,line,(DWORD)n,&wrote,NULL);
     }
@@ -126,8 +126,8 @@ static void file_info(const wchar_t *path,wchar_t *title,int *length) {
     release(&s);
 }
 static void about(HWND parent) {
-    MessageBoxW(parent,L"in_mfm 1.3.0 / C-Player\nMFMP (.mfm, .mfmp)\n44.1 kHz, 16-bit stereo\nProcedural instruments",
-                L"MFM Input 1.3.0",MB_OK|MB_ICONINFORMATION);
+    MessageBoxW(parent,L"in_mfm 1.4.0 / C-Player\nMFMP (.mfm, .mfmp)\n44.1 kHz, 16-bit stereo\nProcedural instruments",
+                L"MFM Input 1.4.0",MB_OK|MB_ICONINFORMATION);
 }
 static void recall_keyboard(HWND parent) {
     if (!keyboard_enabled && !keyboard_set(1))
@@ -149,7 +149,7 @@ static void configure(HWND parent) {
     AppendMenuW(menu,MF_STRING | (keyboard_enabled?MF_CHECKED:0),1,
                 L"播放时显示键盘监视器  Keyboard");
     AppendMenuW(menu,MF_SEPARATOR,0,NULL);
-    AppendMenuW(menu,MF_STRING,2,L"关于 in_mfm 1.3");
+    AppendMenuW(menu,MF_STRING,2,L"关于 in_mfm 1.4");
     POINT pt;
     GetCursorPos(&pt);
     int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,
@@ -176,28 +176,75 @@ static int info_box(const wchar_t *path,HWND parent) {
 /* Only the decode thread changes the core and this cursor. Retain the
    unconsumed part of each 128-frame block across Winamp's 576-frame writes. */
 typedef struct {
-    uint32_t pos, end, replay_until;
+    uint32_t pos, end;
     LONG revision;
     short block[2*MFM_FRAMES];
+    uint32_t replay_until;
+    int ready;
 } Cursor;
 static Level level;
+static Preview preview;
 
-/* The meter reads ahead on the worker, never during metadata queries.
-   The output cursor still counts only samples actually consumed. */
-static int read_block(Cursor *c) {
-    unsigned left=(song.total-c->end)/MFM_FRAMES;
-    while (level.ready<AHEAD && level.ready<left) {
-        if (stopping || seek_ms>=0 || c->revision!=kb_request) return 0;
-        unsigned slot=(level.head+level.ready)%AHEAD;
-        if (mfm_render(song.core,c->block,level.mix[slot])!=MFM_FRAMES) return -1;
-        uint32_t frame=c->end+level.ready*MFM_FRAMES;
-        /* A remix reuses the same pre-mute snapshots. Do not evict the
-           current screen with the start of a long song during catch-up. */
+static int restart_mix(MFMMask mask) {
+    MFM *fresh=mfm_open(song.data,song.size,NULL);
+    if (!fresh) return 0;
+    mfm_set_mask(fresh,mask);
+    mfm_close(song.core);
+    song.core=fresh;
+    return 1;
+}
+
+/* Fill the short safety buffer from the ordinary playback stream. */
+static int fill_ahead(Cursor *c) {
+    while (preview.count<LEAD) {
+        uint32_t frame=c->end+preview.count*MFM_FRAMES;
+        if (frame>=song.total) break;
+        if (stopping || c->revision!=kb_request) return 0;
+        unsigned pos=(preview.head+preview.count)%LEAD;
+        int32_t *mix=preview.mix[pos];
+        if (mfm_render(song.core,c->block,mix)!=MFM_FRAMES) return -1;
         if (frame+MFM_RATE*4>=c->replay_until) keyboard_capture(song.core,frame);
-        measure_block(&level,slot);
+        preview_push(&level,&preview,mix,frame,frame+MFM_FRAMES==song.total);
     }
-    if (!level.ready) return -1;
-    emit_block(&level,c->block);
+    return preview.count?1:-1;
+}
+
+static void show_gain(void) {
+    AcquireSRWLockExclusive(&kb_lock);
+    kb_gain=preview.gain*output_trim;
+    ReleaseSRWLockExclusive(&kb_lock);
+}
+static int prepare_mix(Cursor *c) {
+    LARGE_INTEGER start={0},scored={0},done={0},hz={0};
+    if (diagnostic) QueryPerformanceCounter(&start);
+    memset(&preview,0,sizeof preview);
+    memset(&level,0,sizeof level);
+    /* Estimate from the event list before calling mfm_render even once. */
+    double peak=mfm_score_peak(song.core);
+    preview.gain=preview.target=preview.bound=score_gain(peak);
+    if (diagnostic) QueryPerformanceCounter(&scored);
+    int ok=fill_ahead(c);
+    if (ok!=1) return ok;
+    preview.gain=preview.target;
+    preview.ramp=0;
+    show_gain();
+    c->ready=1;
+    if (diagnostic) {
+        QueryPerformanceCounter(&done);
+        QueryPerformanceFrequency(&hz);
+        report("score_peak",(uint64_t)(peak*1.e6+0.5));
+        report("score_us",(uint64_t)((scored.QuadPart-start.QuadPart)*1000000/hz.QuadPart));
+        report("lead_frames",preview.count*MFM_FRAMES);
+        report("initial_gain",(uint64_t)(preview.gain*1.e6+0.5));
+        report("meter_us",(uint64_t)((done.QuadPart-start.QuadPart)*1000000/hz.QuadPart));
+    }
+    return 1;
+}
+static int read_block(Cursor *c) {
+    int ok=fill_ahead(c);
+    if (ok!=1) return ok;
+    preview_emit(&preview,c->block);
+    if (c->end%(MFM_FRAMES*64)==0) show_gain();
     return 1;
 }
 
@@ -222,7 +269,7 @@ static int advance(Cursor *c,uint32_t target,short *dest) {
 static unsigned __stdcall decode(void *unused) {
     (void)unused;
     Cursor c={0};
-    memset(&level,0,sizeof level);
+    MFMMask mask={0};
     Out_Module *out=mod.outMod;
     short pcm[CHUNK*2*2];
     unsigned writes=0, audible=0;
@@ -238,24 +285,21 @@ static unsigned __stdcall decode(void *unused) {
             report("flush",(unsigned)ms);
             InterlockedExchange(&sent_ms,ms);
         }
-        /* The loudness lookahead holds three seconds of the old mix.
-           Rebuild from the original bytes, including reverb and gain.
-           Never flush or move the user's playback position on a mute.
-           A newer seek/mask interrupts the replay at a block boundary. */
-        if (resume_frame<c.pos || c.revision!=kb_request) {
+        /* Rebuild the score estimate and the playback history after a
+           mute or backward seek. A mask edit never flushes the device. */
+        if (c.revision!=kb_request || resume_frame<c.pos) {
             AcquireSRWLockShared(&kb_lock);
-            MFMMask mask=kb_mask;
-            LONG revision=kb_request;
-            ReleaseSRWLockShared(&kb_lock);
-            MFM *fresh=mfm_open(song.data,song.size,NULL);
-            if (!fresh) { failed=1; break; }
-            mfm_set_mask(fresh,mask);
-            mfm_close(song.core);
-            song.core=fresh;
+            mask=kb_mask;
             c=(Cursor){0};
-            c.revision=revision;
+            c.revision=kb_request;
+            ReleaseSRWLockShared(&kb_lock);
+            if (!restart_mix(mask)) { failed=1; break; }
             c.replay_until=resume_frame;
-            memset(&level,0,sizeof level);
+        }
+        if (!c.ready) {
+            int ready=prepare_mix(&c);
+            if (ready<0) { failed=1; break; }
+            if (!ready || stopping || seek_ms>=0 || c.revision!=kb_request) continue;
         }
         if (c.pos<resume_frame) {
             int caught=advance(&c,resume_frame,NULL);
@@ -307,6 +351,9 @@ static unsigned __stdcall decode(void *unused) {
         resume_frame=c.pos;
         InterlockedExchange(&sent_ms,millis(c.pos));
     }
+    report("gain_drops",preview.drops);
+    report("first_drop_at",preview.first_drop);
+    report("guarded",preview.guarded);
     report("writes",writes);
     report("nonzero",audible);
     report(stopping?"cancel":failed?"error":"eof",c.pos);
@@ -418,7 +465,7 @@ static int play(const wchar_t *path) {
 }
 
 static In_Module mod={
-    .version=INPUT_VERSION, .description="MFMP Input v1.3.0 (procedural)",
+    .version=INPUT_VERSION, .description="MFMP Input v1.4.0 (procedural)",
     .FileExtensions="mfm;mfmp\0MFMP audio (*.mfm;*.mfmp)\0",
     .is_seekable=1, .UsesOutputPlug=1,
     .Config=configure, .About=about, .Init=init, .Quit=quit,

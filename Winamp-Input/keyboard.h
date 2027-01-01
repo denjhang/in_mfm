@@ -7,15 +7,19 @@
 #include <keyboard_skin.h>
 #endif
 
-enum { KW = 416, KROWS = 16, KH = 8*(KROWS+9), KTOP = 16,
+/* The physical view pages 16 slots. The logical view reserves at most
+   four extra lines below the keys, one per scheduled ADPCM source. */
+enum { KW = 416, KROWS = 16, KCLIPS = 4, KLOG = KROWS+KCLIPS, KTOP = 16,
+       KH = KTOP+KLOG*8+24+8,
        CAPTION_H = 32, BUTTON_W = 44, STOP_GRACE_MS = 600 };
 #define KB_STYLE (WS_POPUP|WS_THICKFRAME|WS_VSCROLL|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX)
 static HANDLE kb_thread, kb_exit, kb_wake;
 static volatile LONG kb_recall;
 typedef struct {
-    int pick, count, synth, clips;
+    int pick, count;
     unsigned left, right;
-    unsigned char keys[128];
+    unsigned char keys[96];
+    int low, high;
 } ChannelView;
 static PVOID volatile kb_window;
 static const WCHAR kb_class[] = L"MFM-Keyboard";
@@ -24,9 +28,12 @@ static struct {
     unsigned pixels[KH][KW];
     int height, all, top, count, rows, pin, user_size, dirty, locate;
     int ids[KB_MAX], ms, total, paused, ready;
-    unsigned serial, sources;
+    unsigned serial, sources, assigned;
+    double gain;
+    int used_only, picking;
+    unsigned colors[KROWS];
     MFMFrame data;
-    ChannelView channel[16];
+    ChannelView channel[KLOG];
     MFMMask mask;
     int physical, pressed, hover, pending;
     int selected, follow, dragging, grab, thumb;
@@ -163,28 +170,76 @@ static void label_k(int x, int y, int style, const char *format, ...) {
     }
 }
 
-/* MDPlayer DrawBuff.KeyBoard layout. C0..B7, remap the edge octave
-   for outliers and mark it with an arrow. The note label stays absolute. */
-static void piano_k(int y, int note, BOOL overlay) {
+/* Same high-contrast swatches and ordering as the MA2357 keyboard.
+   The selected colour belongs to the event channel, never a synth slot. */
+static const unsigned palette_k[] = {
+    0xf5293b,0x0078fa,0x00983a,0xd56200,0xb038ff,0x008fae,0xf30a98,0x6a8f00,
+    0x534cff,0xb17800,0x009481,0xf53d1e,0x853cff,0x0088dc,0xdf00df,0x1f9800,
+    0xd90056,0x006dcc,0x009668,0xdf5900,0x9a4ed5,0x008c99,0xd83188,0x808a00,
+    0x3451d3,0xb57600,0x008c59,0xdf2210,0xb00ee7,0x2d81f2,0xef4061,0x489500
+};
+static void color_k(int ch,int choice) {
+    wchar_t name[8], value[8];
+    swprintf_s(name,ARRAYSIZE(name),L"CH%02d",ch+1);
+    if (choice<0) {
+        UINT saved=GetPrivateProfileIntW(L"ChannelColors",name,0,kb_ini);
+        choice=saved && saved<=ARRAYSIZE(palette_k)?(int)saved-1:ch;
+    } else {
+        swprintf_s(value,ARRAYSIZE(value),L"%d",choice+1);
+        WritePrivateProfileStringW(L"ChannelColors",name,choice==ch?NULL:value,kb_ini);
+    }
+    panel.colors[ch]=palette_k[choice];
+}
+static unsigned blend_k(unsigned bg,unsigned rgb,unsigned velocity) {
+    /* MFMP encodes six velocity bits. The decoded maximum is 126. */
+    unsigned a=96+min(velocity,126u)*160/126, result=0;
+    for (int shift=0;shift<24;shift+=8) {
+        unsigned base=(bg>>shift)&255, ink=(rgb>>shift)&255;
+        result|=((base*(256-a)+ink*a+128)>>8)<<shift;
+    }
+    return result;
+}
+static void swatch_k(int x,int y,int w,unsigned rgb) {
+    for (int j=1;j<=6;j++)
+        for (int i=0;i<w;i++) panel.pixels[y+j][x+i]=rgb;
+}
+
+/* C0..B7 with the two edge octaves reused for outliers. Reduce coincident
+   layers to one velocity before blending onto a freshly drawn keyboard. */
+static int displayed_k(int key) {
+    return key<12?key:key>=108?84+key%12:key-12;
+}
+static void piano_k(int y,const ChannelView *g,int note,unsigned rgb,unsigned velocity) {
     static const int dx[] = {0,2,4,6,8,12,14,16,18,20,22,24};
     static const int shape[] = {0,1,2,1,3,0,1,2,1,2,1,3};
-    int key = note-12;
-    if (note >= 0 && note < 12) { key = note; label_k(28,y,RED,"<"); }
-    if (note >= 108) { key = 84+note%12; label_k(28,y,RED,">"); }
-    for (int n = overlay ? 96 : 0; n <= 96; ++n) {
-        int k = n == 96 ? key : n;
-        if (k < 0) break;
-        int x = 32+28*(k/12)+dx[k%12], kind = shape[k%12];
+    int low=g?g->low:note>=0 && note<12, high=g?g->high:note>=108;
+    if (low || high) label_k(28,y,RED,low && high?"*":low?"<":">");
+    for (int pass=0;pass<2;pass++) {
+        for (int k=0;k<96;k++) {
+            unsigned strength=g?g->keys[k]:(note>=0 && displayed_k(note)==k?velocity:0);
+            if (pass && !strength) continue;
+            int x=32+28*(k/12)+dx[k%12], kind=shape[k%12];
 #ifdef MDPLAYER_SKIN
-        blit_k(x,y,keys+4*kind+(n == 96 ? 16 : 0),32,kind == 1 ? 3 : 4,8);
+            if (!pass) blit_k(x,y,keys+4*kind,32,kind==1?3:4,8);
+            else for (int j=0;j<8;j++)
+                for (int i=0;i<(kind==1?3:4);i++) {
+                    unsigned ink=keys[j*32+16+4*kind+i];
+                    if (ink!=0xf5293b && ink!=0xf55a75) continue;
+                    unsigned color=ink==0xf5293b?rgb:rgb+(((0xffffff-rgb)&0xfcfcfc)>>2);
+                    unsigned *pixel=&panel.pixels[y+j][x+i];
+                    *pixel=blend_k(*pixel,color,strength);
+                }
 #else
-        for (int j = 0; j < 8; j++)
-            for (int i = 0; i < 3; ++i) {
-                int white=kind!=1 && (j>=4 || (i>=(kind!=0) && i<3-(kind!=3)));
-                if (white || (kind==1 && j<4))
-                    panel.pixels[y+j][x+i] = n == 96 ? 0xff2828 : white ? 0xdfdfdf : 0;
-            }
+            for (int j=0;j<8;j++)
+                for (int i=0;i<3;i++) {
+                    int white=kind!=1 && (j>=4 || (i>=(kind!=0) && i<3-(kind!=3)));
+                    if (white || (kind==1 && j<4)) {
+                        unsigned *pixel=&panel.pixels[y+j][x+i];
+                        *pixel=pass?blend_k(*pixel,rgb,strength):white?0xdfdfdf:0;
+                    }
+                }
 #endif
+        }
     }
 }
 static void level_k(int y, unsigned peak, BOOL mono) {
@@ -230,39 +285,66 @@ static const char *state_of(const MFMVoice *v) {
     return sounding(v)?"LIVE":"HOLD";
 }
 
-/* Logical rows merge actual contributors. Select one representative
-   for the readout, but keep the full chord, both peaks and slot count. */
+/* IDs 0..15 are always keyboards. IDs 16..19 are ADPCM bindings, even
+   if a WT note and a sample share the same event channel. No UI history
+   is needed to recover the layout after a seek or reopening the window. */
 static void group_k(int i) {
     const MFMVoice *v=&panel.data.voice[i];
-    if (v->ch>=16 || !(v->flags&1)) return;
-    ChannelView *g=&panel.channel[v->ch];
-    BOOL live=sounding(v);
+    BOOL clip=i>=KB_WT;
+    if (!(v->flags&1) || v->ch>=(clip?KCLIPS:KROWS)) return;
+    ChannelView *g=&panel.channel[(clip?KROWS:0)+v->ch];
     if (g->pick<0) g->pick=i;
-    if (!live) return;
+    if (!sounding(v)) return;
     const MFMVoice *old=&panel.data.voice[g->pick];
-    if (!g->count || (i<KB_WT && g->pick>=KB_WT) ||
-        ((i<KB_WT)==(g->pick<KB_WT) &&
-         ((old->flags&2)>(v->flags&2) || ((old->flags&2)==(v->flags&2) &&
-          v->level_l+v->level_r>old->level_l+old->level_r)))) g->pick=i;
+    /* A fluctuating peak must not keep swapping overlapping clips.
+       Prefer the most recently triggered one, with a stable slot tie. */
+    if (!g->count || (clip ? v->cursor<old->cursor :
+            (old->flags&2)>(v->flags&2) || ((old->flags&2)==(v->flags&2) &&
+             v->level_l+v->level_r>old->level_l+old->level_r))) g->pick=i;
     g->left=max(g->left,v->level_l);
     g->right=max(g->right,v->level_r);
-    if (i<KB_WT) {
-        ++g->synth;
-        if (v->key<128) g->keys[v->key]=1;
-    } else ++g->clips;
+    if (!clip && v->key<128) {
+        int key=displayed_k(v->key);
+        if (v->velocity>g->keys[key]) g->keys[key]=v->velocity;
+        if (v->key<12) g->low=1;
+        if (v->key>=108) g->high=1;
+    }
     ++g->count;
 }
+
+static unsigned logical_rows_k(BOOL used_only) {
+    unsigned rows=panel.assigned;
+    if (!rows) return 0xffffu;
+    if (!used_only && (rows&0xffffu)) rows|=0xffffu;
+    return rows;
+}
+
 static BOOL live_k(int id) {
     return panel.physical ? sounding(&panel.data.voice[id]) : panel.channel[id].count>0;
 }
 static BOOL masked_k(int id) {
-    if (!panel.physical) return (panel.mask.channels>>id)&1;
+    if (!panel.physical) return (panel.mask.rows>>id)&1;
     return id<KB_WT ? (int)((panel.mask.wt>>id)&1) : (panel.mask.pcm>>(id-KB_WT))&1;
 }
 
 static void detail_k(int y) {
     int row=panel.selected;
     int id=panel.physical?row:panel.channel[row].pick;
+    if (!panel.physical && row>=KROWS) {
+        int ch=row-KROWS;
+        label_k(0,y,RED,"ADPCM %02d",ch+1);
+        label_k(52,y,BLUE,"FROM CH%02d  ID %d",ch+1,ch);
+        label_k(132,y,BLUE,"ACTIVE %02d",panel.channel[row].count);
+        label_k(0,y+8,RED,"CLIP   ENCODING        SOURCE      MODE     CURSOR      FRAMES      TRIGGER   SLOT  PAN  VOL");
+        if (id<0) label_k(0,y+16,BLUE,"---    ADPCM -- BIT    ----- HZ    ----     ---------   ---------   ---       --    ---  ---");
+        else {
+            const MFMVoice *v=&panel.data.voice[id];
+            label_k(0,y+16,BLUE,"%03u    ADPCM %d BIT     %05u HZ    %s   %09u   %09u   %03u       %02d    %03u  %03u",
+                    v->wave,(v->flags&32)?2:4,v->rate,(v->flags&16)?"STEREO":"MONO  ",
+                    v->cursor,v->length,v->velocity,slot_number(id),v->pan,v->volume);
+        }
+        return;
+    }
     if (id<0) {
         const MFMVoice *ch=&panel.data.channel[row];
         label_k(0,y,RED,"CH %02d   IDLE",row+1);
@@ -284,7 +366,7 @@ static void detail_k(int y) {
     }
     label_k(64,y,BLUE,"CH %02u    PAN %03u    VOL %03u    PEAK L %05u  R %05u",v->ch+1,v->pan,v->volume,v->level_l,v->level_r);
     label_k(296,y,BLUE,"%s",id<KB_WT?instrument_k(v):"ADPCM");
-    if (!panel.physical) label_k(296,y+16,BLUE,"WT %02d  PCM %02d",panel.channel[row].synth,panel.channel[row].clips);
+    if (!panel.physical) label_k(296,y+16,BLUE,"WT %02d",panel.channel[row].count);
     if (id<KB_WT) {
         label_k(0,y+8,RED,"BANK   PROGRAM   PATCH   REGION   WAVE   KEY   VEL   BEND /64   SOURCE");
         label_k(0,y+16,BLUE,"%03u    %03u       %03u     %03u      %03u    %03u   %03u   %+05d      %s",
@@ -303,44 +385,60 @@ static void voice_k(int row,int id) {
     int y=KTOP+row*8;
     ChannelView *g=panel.physical?NULL:&panel.channel[id];
     int source=g?g->pick:id;
-    const MFMVoice *v=source>=0 ? &panel.data.voice[source] : &panel.data.channel[id];
+    BOOL piano=g?id<KROWS:id<KB_WT;
+    const MFMVoice *v=source>=0 ? &panel.data.voice[source] :
+                       piano ? &panel.data.channel[id] : NULL;
     BOOL live=live_k(id);
-    BOOL show=live || (v->flags&1);
-    BOOL piano=source<0?panel.sources!=MFM_SOURCE_CLIP:source<KB_WT;
+    BOOL show=v && (live || (v->flags&1));
 #ifdef MDPLAYER_SKIN
+    /* The keyboard sheet has exactly 16 key beds. ADPCM rows never
+       access it, including when their trigger is currently idle. */
     if (piano) blit_k(0,y,plane+320*(row+1)*8,320,320,8);
 #endif
-    if (g) label_k(0,y,BLUE,"CH %02d ",id+1);
-    else label_k(0,y,BLUE,"%s %02d",kind_of(id),slot_number(id));
+    int number=g ? (piano?id:id-KROWS)+1 : slot_number(id);
+    unsigned ch=g?(unsigned)(number-1):v->ch;
+    unsigned color=ch<KROWS?panel.colors[ch]:palette_k[0];
+    int muted=masked_k(id);
+    if (g) {
+        label_k(0,y,muted?RED:BLUE,muted?"M%s%02d":"%s%02d",piano?"CH":muted?"PC":"PCM",number);
+        swatch_k(20,y,4,color);
+    } else {
+        label_k(0,y,muted?RED:BLUE,muted?"M%s%02d":"%s %02d",kind_of(id),number);
+    }
     label_k(24,y,id==panel.selected?RED:BLUE,id==panel.selected?"-":"+");
-    if (masked_k(id)) label_k(0,y,RED,"M%s%02d",g?"CH ":kind_of(id),slot_number(id));
     if (piano) {
         int key=live && v->key<128?v->key:-1;
-        piano_k(y,key,FALSE);
-        if (g && live)
-            for (int k=0;k<128;k++) if (g->keys[k] && k!=key) piano_k(y,k,TRUE);
+        piano_k(y,g,key,color,v->velocity);
         if (key>=12) label_k(296,y,NOTE,"%s%d",notes[key%12],key/12-1);
         else if (key>=0) label_k(296,y,RED,"%s-1",notes[key]);
         else label_k(296,y,BLUE,"      ");
-    } else if (show) {
-        label_k(32,y,BLUE,"ADPCM %dB %s %05u HZ",(v->flags&32)?2:4,(v->flags&16)?"ST":"MO",v->rate);
-        label_k(116,y,RED,"CLIP %03u",v->wave);
-        if (v->length) {
-            unsigned done=(unsigned)(((uint64_t)v->cursor*40)/v->length);
+    } else {
+        unsigned done=0;
+        if (show) {
+            label_k(32,y,BLUE,"ADPCM %dB %s %05u HZ",(v->flags&32)?2:4,(v->flags&16)?"ST":"MO",v->rate);
+            label_k(116,y,RED,"CLIP %03u",v->wave);
+            if (v->length) {
+                done=(unsigned)(((uint64_t)v->cursor*40)/v->length);
+                label_k(296,y,BLUE,"%3u%%",(unsigned)(((uint64_t)v->cursor*100)/v->length));
+            }
+        } else if (g) {
+            label_k(32,y,BLUE,"ADPCM -- -- ----- HZ");
+            label_k(116,y,RED,"CLIP ---");
+            label_k(296,y,BLUE," --%%");
+        } else label_k(32,y,BLUE,"ADPCM");
+        unsigned progress=show?blend_k(0x21216e,color,v->velocity):0;
+        if (show || g)
             for (int n=0;n<40;++n)
-                for (int j=2;j<6;j++) panel.pixels[y+j][160+n*2]=n<(int)done?0xb8caff:0x21216e;
-            label_k(296,y,BLUE,"%3u%%",(unsigned)(((uint64_t)v->cursor*100)/v->length));
-        }
-    } else label_k(32,y,BLUE,"ADPCM");
+                for (int j=2;j<6;j++) panel.pixels[y+j][160+n*2]=n<(int)done?progress:0x21216e;
+    }
     level_k(y,g?g->left:v->level_l,FALSE);
     level_k(y+4,g?g->right:v->level_r,FALSE);
     if (g) {
-        if (!piano && show) label_k(324,y,BLUE,"ADPCM %03u",v->wave);
-        else if (piano && (show || (panel.data.wt_started&(1u<<id))))
-            label_k(324,y,live?BLUE:RED,"%s",instrument_k(v));
+        if (!piano) label_k(324,y,BLUE,"FROM CH%02d  ID %d",number,number-1);
+        else if (show || (panel.data.wt_started&(1u<<id)))
+            label_k(324,y,BLUE,"%s",instrument_k(v));
         else label_k(324,y,BLUE,"---");
-        if (g->synth && g->clips) label_k(384,y,RED,"+");
-        if (live) label_k(392,y,BLUE,"%02d",g->count);
+        if (live || !piano) label_k(392,y,BLUE,"%02d",g->count);
     } else if (show) {
         label_k(324,y,BLUE,"%02u",v->ch+1);
         if (id<KB_WT) label_k(336,y,BLUE,"%03u %03u",v->bank,v->program);
@@ -352,9 +450,8 @@ static void voice_k(int row,int id) {
 static void compose_k(void) {
     int wt=0,pcm=0,channels=0,first=-1;
     panel.count=0;
-    panel.rows=panel.sources==MFM_SOURCE_CLIP ? KB_MAX-KB_WT : KROWS;
     ZeroMemory(panel.channel,sizeof panel.channel);
-    for (int ch=0;ch<16;ch++) panel.channel[ch].pick=-1;
+    for (int ch=0;ch<KLOG;ch++) panel.channel[ch].pick=-1;
     for (int i=0;i<KB_MAX;i++) {
         const MFMVoice *v=panel.data.voice+i;
         group_k(i);
@@ -362,16 +459,26 @@ static void compose_k(void) {
             if (i<KB_WT) ++wt; else ++pcm;
         }
     }
-    for (int ch=0;ch<16;ch++) if (panel.channel[ch].count) ++channels;
-    for (int i=0;i<(panel.physical?KB_MAX:panel.rows);i++) {
-        if (panel.physical && !(panel.sources & (i<KB_WT ? MFM_SOURCE_WT : MFM_SOURCE_CLIP))) continue;
-        BOOL live=live_k(i);
-        if (first<0 && live) first=panel.count;
-        if (panel.all || live) panel.ids[panel.count++]=i;
-    }
-    if (panel.locate && panel.all && first>=0) {
-        panel.top=first;
-        panel.locate=0;
+    for (int ch=0;ch<KROWS;ch++)
+        if (panel.channel[ch].count || (ch<KCLIPS && panel.channel[ch+KROWS].count)) ++channels;
+    if (panel.physical) {
+        panel.rows=panel.sources==MFM_SOURCE_CLIP ? KCLIPS : KROWS;
+        for (int i=0;i<KB_MAX;i++) {
+            if (!(panel.sources & (i<KB_WT ? MFM_SOURCE_WT : MFM_SOURCE_CLIP))) continue;
+            BOOL live=live_k(i);
+            if (first<0 && live) first=panel.count;
+            if (panel.all || live) panel.ids[panel.count++]=i;
+        }
+        if (panel.locate && panel.all && first>=0) {
+            panel.top=first;
+            panel.locate=0;
+        }
+    } else {
+        unsigned rows=logical_rows_k(panel.used_only);
+        for (int id=0;id<KLOG;id++)
+            if (rows&(1u<<id)) panel.ids[panel.count++]=id;
+        panel.rows=panel.count;
+        panel.top=0;
     }
     panel.top=max(0,min(panel.top,panel.count-panel.rows));
     if (panel.follow) {
@@ -384,6 +491,8 @@ static void compose_k(void) {
         }
         if (choice>=0) panel.selected=choice;
         else if (panel.selected<0 && panel.count) panel.selected=panel.ids[panel.top];
+        /* In a fixed view the detail pane also stays on its chosen row. */
+        if (!panel.physical) panel.follow=0;
     }
     int extra=panel.selected<0 ? 0 : 24;
     panel.height=KTOP+panel.rows*8+8+extra;
@@ -391,14 +500,15 @@ static void compose_k(void) {
     label_k(0,0,RED,panel.physical?"[SLOT]":"[CHANNEL]");
     label_k(48,0,BLUE,"WT%02d/64",wt);
     label_k(88,0,BLUE,"PCM%02d/04",pcm);
-    label_k(136,0,BLUE,"CH%02d/%02d",channels,panel.rows);
-    if (panel.pending || !panel.ready) label_k(176,0,RED,"WAIT");
-    else if (panel.mask.channels) label_k(176,0,RED,"CH MASK");
+    label_k(136,0,BLUE,"CH%02d/%02d",channels,panel.sources==MFM_SOURCE_CLIP?KCLIPS:KROWS);
+    if (panel.pending || !panel.ready || !panel.gain) label_k(176,0,RED,"WAIT");
+    else if (panel.mask.rows || panel.mask.channels) label_k(176,0,RED,"CH MASK");
     else if (panel.mask.wt || panel.mask.pcm) label_k(176,0,RED,"SLOT MASK");
+    else label_k(176,0,BLUE,"GAIN %+.1fDB",20*log10(panel.gain));
     int t=panel.ms,end=panel.total;
     label_k(244,0,panel.paused?RED:BLUE,"%s %02d:%02d.%02d/%02d:%02d",panel.paused?"PAUSE":"PLAY ",
             t/60000,t/1000%60,t/10%100,end/60000,end/1000%60);
-    label_k(332,0,RED,panel.all?"[ALL]":"[LIVE]");
+    label_k(332,0,RED,panel.physical?(panel.all?"[ALL]":"[LIVE]"):(panel.used_only?"[USED]":"[ALL]"));
     label_k(360,0,panel.pin?RED:BLUE,"[PIN]");
 #ifdef MDPLAYER_SKIN
     blit_k(0,8,plane,320,320,8);
@@ -407,10 +517,20 @@ static void compose_k(void) {
     label_k(256,8,BLUE,"VOL");
     label_k(296,8,BLUE,"NOTE");
 #endif
-    label_k(324,8,RED,panel.physical?"CH BNK PGM VEL PAN":"INSTRUMENT       N");
+    label_k(324,8,RED,panel.physical?"CH BNK PGM VEL PAN":
+            (panel.assigned&0xf0000u)?"INST / SOURCE    N":"INSTRUMENT       N");
     if (panel.sources==MFM_SOURCE_CLIP) {
         label_k(32,8,BLUE,"FORMAT      SOURCE   CLIP       PROGRESS");
         label_k(296,8,BLUE,"DONE");
+    }
+    if (!panel.physical) {
+        if (panel.picking) {
+            ZeroMemory(panel.pixels[8],8*sizeof panel.pixels[0]);
+            label_k(0,8,RED,"CH %02d",panel.picking);
+            for (int i=0;i<(int)ARRAYSIZE(palette_k);i++)
+                swatch_k(32+8*i,8,7,palette_k[i]);
+            label_k(296,8,BLUE,"[DEFAULT]  [CANCEL]");
+        } else label_k(172,8,BLUE,"CLICK COLOR TO EDIT");
     }
     for (int j=0;j<panel.rows && panel.top+j<panel.count;++j)
         voice_k(j,panel.ids[panel.top+j]);
@@ -448,6 +568,7 @@ static void standby_k(HWND hwnd) {
     int old_height = panel.height;
     panel.height = 32;
     panel.serial = 0;
+    panel.picking = 0;
     panel.selected = -1;
     panel.count = panel.rows = panel.ready = 0;
     ZeroMemory(&panel.data,sizeof panel.data);
@@ -470,7 +591,7 @@ static void refresh_k(HWND hwnd) {
         if (standby && !IsIconic(hwnd)) standby_k(hwnd);
         return;
     }
-    unsigned serial=kb_serial, sources=kb_sources;
+    unsigned serial=kb_serial, sources=kb_sources, assigned=kb_rows;
     int ms=display_ms, total=kb_total, pause=paused!=0;
     unsigned index=(unsigned)min(ms,max(0,total-1))/KB_MS;
     const FrameBin *b=kb_bins?kb_bins+index%KB_BINS:NULL;
@@ -481,13 +602,17 @@ static void refresh_k(HWND hwnd) {
         return;
     }
     int pending=kb_applied!=kb_request;
-    if (pending!=panel.pending || memcmp(&panel.mask,&kb_mask,sizeof kb_mask)) panel.dirty=1;
+    if (pending!=panel.pending || !same_mask_k(panel.mask,kb_mask)) panel.dirty=1;
+    if (panel.gain!=kb_gain) panel.dirty=1;
+    panel.gain=kb_gain;
     panel.pending=pending;
     panel.mask=kb_mask;
     ReleaseSRWLockShared(&kb_lock);
     if (serial!=panel.serial) {
         panel.serial=serial;
+        panel.picking=0;
         panel.sources=sources;
+        panel.assigned=assigned;
         panel.top=0;
         panel.selected=-1;
         panel.follow=sources==MFM_SOURCE_CLIP;
@@ -530,10 +655,10 @@ static void mask_k(HWND hwnd,int id) {
         MFMMask mask=kb_mask;
         if (id==-2) mask=(MFMMask){0};
         else if (!panel.physical) {
-            mask.wt=mask.pcm=0;
-            mask.channels ^= id==-1 ? ((1u<<panel.rows)-1) : 1u<<id;
+            mask.wt=mask.pcm=mask.channels=0;
+            mask.rows ^= id==-1 ? logical_rows_k(FALSE) : 1u<<id;
         } else {
-            mask.channels=0;
+            mask.rows=mask.channels=0;
             if (id==-1) {
                 if (panel.sources&MFM_SOURCE_WT) mask.wt=~mask.wt;
                 if (panel.sources&MFM_SOURCE_CLIP) mask.pcm^=15;
@@ -653,6 +778,12 @@ static LRESULT CALLBACK keyboard_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         scroll_k(hwnd,panel.top - 3*GET_WHEEL_DELTA_WPARAM(wp)/WHEEL_DELTA);
         return 0;
     case WM_KEYDOWN:
+        if (wp==VK_ESCAPE && panel.picking) {
+            panel.picking=0;
+            panel.dirty=1;
+            refresh_k(hwnd);
+            return 0;
+        }
         switch (wp) {
         case VK_HOME: case VK_END: scroll_k(hwnd,wp == VK_HOME ? 0 : panel.count); return 0;
         case VK_DOWN: case VK_UP: scroll_k(hwnd,panel.top+(wp == VK_DOWN ? 1 : -1)); return 0;
@@ -702,7 +833,11 @@ static LRESULT CALLBACK keyboard_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
-        mask_k(hwnd,-2);
+        if (panel.picking) {
+            panel.picking=0;
+            panel.dirty=1;
+            refresh_k(hwnd);
+        } else mask_k(hwnd,-2);
         return 0;
     case WM_LBUTTONDBLCLK: case WM_LBUTTONDOWN: {
         RECT r;
@@ -719,6 +854,17 @@ static LRESULT CALLBACK keyboard_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int x = LOWORD(lp)*KW/r.right;
         int y = (HIWORD(lp)-CAPTION_H)*panel.height/(r.bottom-CAPTION_H);
         int end = KTOP+panel.rows*8;
+        if (panel.picking) {
+            int ch=panel.picking-1;
+            panel.picking=0;
+            if (y>=8 && y<KTOP) {
+                if (x>=32 && x<288) color_k(ch,(x-32)/8);
+                else if (x>=296 && x<332) color_k(ch,ch);
+            }
+            panel.dirty=1;
+            refresh_k(hwnd);
+            return 0;
+        }
         if (y >= 8 && y < KTOP && x < 12) {
             mask_k(hwnd,-1);
             return 0;
@@ -734,7 +880,13 @@ static LRESULT CALLBACK keyboard_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (y >= KTOP && y < end && x < 400) {
             int i = panel.top+(y-KTOP)/8;
             if (i >= panel.count) break;
-            if (x<22 || x>=30) {
+            if (!panel.physical && x>=20 && x<24) {
+                panel.picking=panel.ids[i]%KROWS+1;
+                panel.dirty=1;
+                refresh_k(hwnd);
+                return 0;
+            }
+            if (x<(panel.physical?22:24) || x>=30) {
                 mask_k(hwnd,panel.ids[i]);
                 return 0;
             }
@@ -753,7 +905,12 @@ static LRESULT CALLBACK keyboard_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetWindowPos(hwnd,panel.pin ? HWND_TOPMOST : HWND_NOTOPMOST,0,0,0,0,
                          SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
         } else if (x >= 330 && x < 358) {
-            panel.all = !panel.all;
+            if (panel.physical) panel.all=!panel.all;
+            else {
+                panel.used_only=!panel.used_only;
+                if (panel.selected>=0 && !(logical_rows_k(panel.used_only)&(1u<<panel.selected)))
+                    panel.selected=-1;
+            }
             panel.top = 0;
         } else if (panel.physical && x>=48 && x<124) {
             int start=x<88?0:KB_WT;
@@ -807,6 +964,8 @@ static unsigned __stdcall keyboard_main(void *param) {
             if (!hwnd) {
                 panel.user_size = panel.pin = panel.dragging = panel.hover = panel.pressed = 0;
                 panel.all = 1;
+                panel.used_only = panel.picking = 0;
+                for (int i=0;i<KROWS;i++) color_k(i,-1);
                 panel.physical = GetPrivateProfileIntW(L"Playback",L"View",0,kb_ini)==1;
                 panel.height = KTOP+KROWS*8+8;
                 panel.serial = 0;

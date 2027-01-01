@@ -21,6 +21,7 @@ static MFM *empty(void) {
     MFMFrame f;
     mfm_snapshot(m,&f);
     CHECK(!mfm_monitor_sources(m));
+    CHECK(!mfm_monitor_rows(m));
     CHECK(!f.voice[0].flags && f.voice[67].patch==65535 && f.voice[19].ch==255);
     CHECK(f.channel[9].ch==9 && f.channel[9].bank==120 && f.channel[9].flags==4);
     CHECK(f.channel[15].ch==15 && f.channel[15].bank==121 && !f.channel[15].flags);
@@ -74,6 +75,7 @@ static void note_test(void) {
     for(unsigned i=0;i<sizeof(events)/sizeof(*events);i++) CHECK(append(m,events[i]));
 #ifdef MFM_MONITOR
     CHECK(mfm_monitor_sources(m)==MFM_SOURCE_WT);
+    CHECK(mfm_monitor_rows(m)==(1u<<3));
     int attack=0,released=0;
 #endif
     for(int i=0;i<180;i++) {
@@ -185,6 +187,7 @@ static void clip_test(int type,int rate) {
     CHECK(append(m,e));
 #ifdef MFM_MONITOR
     CHECK(mfm_monitor_sources(m)==MFM_SOURCE_CLIP);
+    CHECK(mfm_monitor_rows(m)==(w->bandwidth>32000 ? 0u : 1u<<17));
 #endif
     for(int i=0;i<(w->count+127)/128+1;i++) {
         tick(m);
@@ -211,6 +214,35 @@ static void clip_test(int type,int rate) {
     mfm_close(m);
 }
 #ifdef MFM_MONITOR
+static void rows_test(void) {
+    MFM *m=empty();
+    Wave *w=&m->waves[0];
+    m->nwaves=1;
+    w->count=256;
+    w->channels=1;
+    w->data=calloc(w->count,sizeof(int));
+    CHECK(w->data && !mfm_monitor_rows(NULL));
+    const Event events[]={
+        {0,NOTE,0,69,100},{1,NOTE,15,69,90},
+        {2,NOTE,8,60,0},     /* An unmatched off cannot reserve a WT row. */
+        {3,WAVE,4,0,100},    /* Parsed but never dispatched to a clip player. */
+        {5,WAVE,3,0,100},{9,WAVE,0,0,100},{13,WAVE,3,0,100}
+    };
+    for (unsigned i=0;i<sizeof events/sizeof *events;++i) CHECK(append(m,events[i]));
+    const unsigned layout=1u|(1u<<15)|(1u<<16)|(1u<<19);
+    CHECK(mfm_monitor_rows(m)==layout);
+    for (int i=0;i<17;i++) {
+        int16_t pcm[256];
+        CHECK(mfm_render(m,pcm,NULL)==128);
+        mfm_snapshot(m,&snap);
+        CHECK(mfm_monitor_rows(m)==layout);
+        int ch=i==5 || i==6 || i==13 || i==14 ? 3 : i==9 || i==10 ? 0 : -1;
+        CHECK(voices(1)==(ch>=0));
+        if (ch>=0) CHECK(snap.voice[67].ch==ch);
+    }
+    mfm_close(m);
+}
+
 /* Each probe compares a masked full render with a separate instance
    containing just the retained sources, including the room response.
    The full unmasked instance independently checks the meter timeline. */
@@ -248,6 +280,12 @@ static void expect_mask(MFMMask mask,int keep,int room_on) {
     Output a,b,c,silence={0};
     int changed=0, audible=0;
     mfm_set_mask(test,mask);
+    MFM before;
+    memcpy(&before,test,sizeof before);
+    double estimate=mfm_score_peak(test);
+    CHECK(!memcmp(&before,test,sizeof before));
+    CHECK(estimate==mfm_score_peak(expected));
+    CHECK((estimate>0.)==(keep!=0));
     for (int i=0;i<24;i++) {
         if (!room_on && i==16) {
             MFMMask clear={0};
@@ -274,12 +312,34 @@ static void expect_mask(MFMMask mask,int keep,int room_on) {
     CHECK(changed==(keep!=ALL_THREE) && audible==(keep!=0));
     mfm_close(expected);mfm_close(test);mfm_close(full);
 }
+/* The largest trigger can be minutes from the start. The scanner must
+   see it without changing the playback position or advancing a voice. */
+static void late_score_test(void) {
+    MFM *m=mask_fixture(CLIP_C,0);
+    CHECK(m->count==1);
+    m->events[0].y=6;
+    double quiet=mfm_score_peak(m);
+    m->blocks=300100;
+    Event late={300000,WAVE,1,0,126};
+    CHECK(append(m,late));
+    double strong=mfm_score_peak(m);
+    CHECK(quiet>0 && strong>18*quiet && strong<24*quiet);
+    CHECK(!m->block && !m->next && !m->play[3].wave);
+    m->events[1].block=300;
+    CHECK(mfm_score_peak(m)==strong);
+    mfm_close(m);
+}
 static void mask_test(void) {
     const MFMMask masks[]={
-        {0,0,0},{UINT64_C(1)<<63,0,0},{0,8,0},{0,0,2},{0,0,1u<<15},
-        {UINT64_C(1)<<62,8,0},{UINT64_C(1)<<63,0,2},{0,8,1u<<15}
+        {0},{UINT64_C(1)<<63,0,0,0},{0,8,0,0},{0,0,2,0},{0,0,1u<<15,0},
+        {UINT64_C(1)<<62,8,0,0},{UINT64_C(1)<<63,0,2,0},{0,8,1u<<15,0},
+        /* Channel 1 carries both WT_B and CLIP_C. Keep either in isolation. */
+        {0,0,0,2},{0,0,0,1u<<17},{0,0,0,(1u<<15)|2},{0,0,0,(1u<<15)|(1u<<17)},
+        {0,0,0,0xfffff},{0,0,0,1u<<19}
     };
-    const int keep[]={ALL_THREE,WT_B|CLIP_C,WT_A|WT_B,WT_A,WT_B|CLIP_C,WT_A,0,WT_B};
+    const int keep[]={ALL_THREE,WT_B|CLIP_C,WT_A|WT_B,WT_A,WT_B|CLIP_C,WT_A,0,WT_B,
+                      WT_A|CLIP_C,WT_A|WT_B,CLIP_C,WT_B,0,ALL_THREE};
+    CHECK(sizeof masks/sizeof *masks==sizeof keep/sizeof *keep);
     for (unsigned i=0;i<sizeof masks/sizeof *masks;++i) {
         expect_mask(masks[i],keep[i],0);
         expect_mask(masks[i],keep[i],1);
@@ -293,7 +353,9 @@ int main(void) {
     clip_test(2,4);clip_test(2,12);clip_test(3,5);clip_test(3,13);clip_test(3,21);
     clip_test(3,12);clip_test(2,21);
 #ifdef MFM_MONITOR
+    rows_test();
     mask_test();
+    late_score_test();
 #endif
     printf("%08x\n",digest);
     return 0;

@@ -99,6 +99,21 @@ unsigned mfm_monitor_sources(const MFM *m) {
     }
     return mask;
 }
+unsigned mfm_monitor_rows(const MFM *m) {
+    unsigned rows=0;
+    if (!m) return 0;
+    for (int i=0;i<m->count;i++) {
+        const Event *e=&m->events[i];
+        if (e->type==NOTE && e->y) rows|=1u<<e->ch;
+        if (e->type==WAVE && e->ch<4) {
+            /* A clip exceeding the bandwidth cap cannot play even
+               alone. Temporary contention must not change the layout. */
+            const Wave *w=&m->waves[e->x];
+            if (w->count>0 && w->bandwidth<=32000) rows|=1u<<(16+e->ch);
+        }
+    }
+    return rows;
+}
 /* Wave triggers are immediate, unlike the synth command queue. Capture
    the identity before the last sample can retire a clip within the block. */
 static void monitor_players(MFM *m) {
@@ -145,14 +160,7 @@ void mfm_close(MFM *m) {
     free(m);
 }
 
-MFM *mfm_open(const void *bytes, size_t size, const char **error) {
-    MFM *m=calloc(1,sizeof *m);
-    if (error) *error=NULL;
-    if (!m || !read_file(m,bytes,size)) {
-        if (error) *error=m?m->error:"allocation failed";
-        mfm_close(m);
-        return NULL;
-    }
+static void initial_controls(MFM *m) {
     m->master=126;
     m->first_wave=1024;
     m->free_count=64;
@@ -164,6 +172,20 @@ MFM *mfm_open(const void *bytes, size_t size, const char **error) {
         Channel c={i==9?120:121,0,i==9?128:0,100,((100*127>>7)*126)>>7,64,0,256,127,0,64};
         m->ch[i]=c;
     }
+}
+#ifdef MFM_MONITOR
+#include "score.inc"
+#endif
+
+MFM *mfm_open(const void *bytes, size_t size, const char **error) {
+    MFM *m=calloc(1,sizeof *m);
+    if (error) *error=NULL;
+    if (!m || !read_file(m,bytes,size)) {
+        if (error) *error=m?m->error:"allocation failed";
+        mfm_close(m);
+        return NULL;
+    }
+    initial_controls(m);
 #ifdef MFM_MONITOR
     clear_frame(&m->snapshot,m);
 #endif
@@ -186,8 +208,9 @@ int mfm_render(MFM *m,int16_t pcm[256],int32_t *mix) {
     clear_frame(&m->snapshot,m);
     monitor_players(m);
     unsigned muted_clips=m->mask.pcm;
+    unsigned muted_triggers=m->mask.channels | (m->mask.rows>>16);
     for (int i=0;i<4;i++)
-        if (m->mask.channels & (1u<<m->play[i].ch)) muted_clips|=1u<<i;
+        if (muted_triggers & (1u<<m->play[i].ch)) muted_clips|=1u<<i;
 #endif
     if (!synthesize(m,&m->queue[1-(m->block&1)],out)) return -1;
     if (m->reverb && m->reverb->preset) process_room(m->reverb,out);

@@ -19,6 +19,8 @@ test_adpcm.exe || exit /b 1
 test_api.exe || exit /b 1
 %cc% /DMFM_LISTENING ..\..\C-Player\test_headroom.c /Fe:test_headroom.exe || exit /b 1
 test_headroom.exe || exit /b 1
+%cc% ..\test_level.c /Fe:test_level.exe || exit /b 1
+test_level.exe || exit /b 1
 python -B ..\..\C-Player\test_monitor.py || exit /b 1
 popd
 popd

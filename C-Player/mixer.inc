@@ -123,7 +123,7 @@ static int synthesize(MFM *m,Queue *prev,I32 out[256]) {
 #ifdef MFM_MONITOR
             /* The delayed owner still supplies this block before a steal. */
             active[n].muted=(uint8_t)(((m->mask.wt>>i)&1) ||
-                (s->monitor.ch<16 && (m->mask.channels & (1u<<s->monitor.ch))));
+                (s->monitor.ch<16 && ((m->mask.channels|m->mask.rows) & (1u<<s->monitor.ch))));
 #endif
             ++n;
         }

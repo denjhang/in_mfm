@@ -26,7 +26,7 @@ typedef struct {
     MFMVoice voice[68], channel[16];
     uint32_t wt_started; /* Channels with an actual synth voice up to this block. */
 } MFMFrame;
-typedef struct { uint64_t wt; uint32_t pcm, channels; } MFMMask;
+typedef struct { uint64_t wt; uint32_t pcm, channels, rows; } MFMMask;
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,11 +36,21 @@ extern "C" {
 void mfm_snapshot(const MFM *m,MFMFrame *frame);
 /* Call on the render thread before the next block. Set bit i to mute
    zero-based WT slot i, PCM slot i, or all voices on logical channel i.
+   The rows field uses mfm_monitor_rows() numbering and can mute WT
+   and ADPCM separately even when they share the same source channel.
    Masks are combined by OR. Voice state and meters remain pre-mute. */
 void mfm_set_mask(MFM *m,MFMMask mask);
 /* Source types actually scheduled, including delayed starts. */
 enum { MFM_SOURCE_WT=1, MFM_SOURCE_CLIP=2 };
 unsigned mfm_monitor_sources(const MFM *m);
+/* Whole-song logical layout. Bits 0..15 are WT note-on channels.
+   Bits 16..19 are playable ADPCM trigger channels 0..3, independent
+   of physical slot assignment, overlap and the current playback time. */
+unsigned mfm_monitor_rows(const MFM *m);
+/* Estimate the whole score's dry peak with the current mute mask, starting
+   from the initial controls. 1.0 is full scale, 0 means silence or no
+   estimate. Does not render, advance playback, or bound the actual peak. */
+double mfm_score_peak(const MFM *m);
 #ifdef __cplusplus
 }
 #endif

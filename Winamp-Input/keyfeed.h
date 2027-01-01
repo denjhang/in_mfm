@@ -1,4 +1,4 @@
-/* The decoder prefetches nearly three seconds of PCM. Tag each meter bin
+/* The worker can decode ahead of the device. Tag each meter bin
    with its absolute output time, independently of the worker's cursor. */
 #include "monitor.h"
 enum { KB_MS=20, KB_MAX=68, KB_WT=64, KB_BINS=2048 };
@@ -12,8 +12,9 @@ static wchar_t kb_ini[MAX_PATH];
 static volatile LONG keyboard_enabled, display_ms;
 static SRWLOCK kb_lock=SRWLOCK_INIT;
 static FrameBin *kb_bins;
-static unsigned kb_serial, kb_sources;
+static unsigned kb_serial, kb_sources, kb_rows;
 static int kb_playing, kb_total;
+static double kb_gain;
 static BOOL kb_no_ui, kb_standby, kb_loading;
 static ULONGLONG kb_hide_after, kb_started;
 static volatile LONG kb_request, kb_applied;
@@ -21,8 +22,11 @@ static MFMMask kb_mask;
 
 /* Only the worker reads this request to modify its own synth. The UI
    never touches the decode cursor, level buffers or host output. */
+static BOOL same_mask_k(MFMMask a,MFMMask b) {
+    return a.wt==b.wt && a.pcm==b.pcm && a.channels==b.channels && a.rows==b.rows;
+}
 static void request_k(MFMMask mask) {
-    if (mask.wt==kb_mask.wt && mask.pcm==kb_mask.pcm && mask.channels==kb_mask.channels) return;
+    if (same_mask_k(mask,kb_mask)) return;
     kb_mask=mask;
     InterlockedIncrement(&kb_request);
     if (kb_playing && wake) SetEvent(wake);
@@ -54,11 +58,14 @@ static void keyboard_init(HMODULE module,const wchar_t *ini) {
 }
 
 static void keyboard_begin(int duration) {
-    unsigned sources=mfm_monitor_sources(song.core);
+    unsigned rows=mfm_monitor_rows(song.core);
+    unsigned sources=(rows&0xffffu ? MFM_SOURCE_WT : 0) | (rows>>16 ? MFM_SOURCE_CLIP : 0);
     AcquireSRWLockExclusive(&kb_lock);
-    if (!kb_bins) kb_bins=calloc(KB_BINS,sizeof(*kb_bins));
+    if (!kb_bins && !kb_no_ui) kb_bins=calloc(KB_BINS,sizeof(*kb_bins));
+    kb_gain=0;
     ++kb_serial;
-    kb_sources=sources?sources:MFM_SOURCE_WT|MFM_SOURCE_CLIP;
+    kb_sources=sources?sources:MFM_SOURCE_WT;
+    kb_rows=rows;
     kb_playing=TRUE;
     kb_standby=kb_loading=FALSE;
     kb_started=GetTickCount64();
