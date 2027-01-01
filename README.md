@@ -2,7 +2,7 @@
 
 A standalone x86 input plugin for MFMP ringtones, tested with XMPlay 4.0.0.1. The release needs only one DLL.
 
-[下载 Windows x86 版](https://github.com/denjhang/in_mfm/releases/download/v1.3.0/in_mfm-v1.3.0-x86.zip) · [单独下载 DLL](https://github.com/denjhang/in_mfm/releases/download/v1.3.0/in_mfm.dll) · [SHA-256 校验值](https://github.com/denjhang/in_mfm/releases/download/v1.3.0/SHA256SUMS.txt) · [更新说明](https://github.com/denjhang/in_mfm/releases/tag/v1.3.0)
+[下载 Windows x86 版](https://github.com/denjhang/in_mfm/releases/download/v1.4.0/in_mfm-v1.4.0-x86.zip) · [单独下载 DLL](https://github.com/denjhang/in_mfm/releases/download/v1.4.0/in_mfm.dll) · [SHA-256 校验值](https://github.com/denjhang/in_mfm/releases/download/v1.4.0/SHA256SUMS.txt) · [更新说明](https://github.com/denjhang/in_mfm/releases/tag/v1.4.0)
 
 ## 在 XMPlay 播放 MFM
 
@@ -12,9 +12,7 @@ A standalone x86 input plugin for MFMP ringtones, tested with XMPlay 4.0.0.1. Th
 
 卸载时退出播放器并移走这个 DLL 即可。插件使用 Winamp 2 输入接口，支持中文文件名、暂停、前后定位和曲终切换。目前只实测了 32 位 XMPlay，其他宿主的兼容性待验证。
 
-### v1.4.0 键盘监视器（源码版）
-
-上方下载链接指向 v1.3.0。当前源码包含固定采样行、整曲筛选、通道配色和乐谱增益估算。
+### v1.4.0 键盘监视器
 
 播放 MFM 时会自动打开 **MFM Keyboard**。窗口使用内置像素字形和 Windows GDI，支持缩放、置顶和最小化。
 
@@ -57,7 +55,7 @@ HeadroomDB=10
 
 使用默认余量 0 dB，用独立宿主抓取插件实际输出，在播放器效果和系统音量之前测量。按输入 SHA-256 去重，572 份全部有非零输出，总计 333,590,272 帧。[逐文件测量](tests/levels.csv)包含响度、真峰值及 PCM 摘要。增益算法已改变，早期版本的 PCM 摘要不适用于本版。
 
-波表与 ADPCM 共用通道 0 的对照测试中，分别屏蔽两行，输出与单独渲染另一行的参考 PCM 逐字节一致。[v1.4.0 测试 DLL 的 SHA-256](tests/dll.sha256) 为 `8a4b00dfa863b3ab0d3bb53562d19b806f4dca8755bcbb3b6096c736199de4d3`。
+波表与 ADPCM 共用通道 0 的对照测试中，分别屏蔽两行，输出与单独渲染另一行的参考 PCM 逐字节一致。[v1.4.0 DLL 的 SHA-256](tests/dll.sha256) 为 `8a4b00dfa863b3ab0d3bb53562d19b806f4dca8755bcbb3b6096c736199de4d3`。
 
 | 样本 | 数量 | 响度中位数 | 最高真峰值 | 满幅样本数 |
 | --- | ---: | ---: | ---: | ---: |
