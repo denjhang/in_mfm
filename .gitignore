@@ -1,0 +1,16 @@
+/Winamp-Input/build/
+/dist/
+__pycache__/
+*.obj
+*.pdb
+*.lib
+*.exp
+*.dll
+*.exe
+*.zip
+*.mfm
+*.mfmp
+*.wav
+*.raw
+bank.inc
+generated_bank.inc
