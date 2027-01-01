@@ -140,6 +140,24 @@ static int attack(MFM *m,Queue *q,int ch,int key,int velocity) {
         I16 *p=request(m,q,3,n.slot[j]);
         if (!p) return 0;
         params(m,p,c,patch,mapped,velocity,region_at(m,n.region[j]));
+#ifdef MFM_MONITOR
+        /* Keep attack metadata with its delayed command. The note list
+           can already refer to a replacement owner when this slot sounds. */
+        MFMVoice *v=&q->list[q->n-1].monitor;
+        *v=idle_voice;
+        v->ch=(Byte)ch;
+        v->key=m->input_key;
+        v->bank=(Byte)c->bank;
+        v->program=(Byte)c->program;
+        v->velocity=(Byte)velocity;
+        v->volume=(Byte)c->volume;
+        v->pan=(Byte)position(patch,c->pan);
+        v->bend=(I16)c->bend;
+        v->patch=(uint16_t)patch;
+        v->region=(uint16_t)n.region[j];
+        v->wave=region_at(m,n.region[j])[1];
+        v->flags=(Byte)(1|(c->patch==128?4:0)|(patch>=228 && patch<=235?8:0));
+#endif
     }
     return 1;
 }
@@ -157,6 +175,12 @@ static int control(MFM *m,Queue *q,int ch,int type,int key) {
             const Byte *r=region_at(m,n->region[j]);
             I16 *p=request(m,q,type==NOTE?2:type==BEND?6:type==MODULATION?7:5,n->slot[j]);
             if (!p) return 0;
+#ifdef MFM_MONITOR
+            MFMVoice *vctrl=&q->list[q->n-1].monitor;
+            vctrl->pan=(Byte)position(n->patch,c->pan);
+            vctrl->volume=(Byte)c->volume;
+            vctrl->bend=(I16)c->bend;
+#endif
             if (type==NOTE) {
                 p[2]=(I16)env_rate[r[27]];
                 p[3]=(I16)env_rate[r[20]]; p[4]=(I16)env_scale[r[23]];
@@ -237,6 +261,9 @@ static int dispatch(MFM *m,Queue *q,Event e) {
         c->patch=!(x&1)?128:x==121?e.y:x==125 && e.y<=5?222+e.y:x==17 && e.y<=7?228+e.y:255;
         return 1;
     case NOTE:
+#ifdef MFM_MONITOR
+        m->input_key=(Byte)e.x;
+#endif
         if (!(c->bank&1)) {
             if (x<=6) x+=100;
             else if (x==7) return 1;

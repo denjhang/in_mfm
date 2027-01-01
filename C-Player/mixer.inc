@@ -19,6 +19,9 @@ static void apply(Slot *s,const I16 *p) {
         break;
     }
     case 2: case 4:
+#ifdef MFM_MONITOR
+        s->monitor.flags|=2;
+#endif
         w[0]&=~2; w[13]=p[0]==2?p[2]:32767; w[15]=-1; w[16]=0;
         if (p[0]==2) {
             w[37]=w[31]=-1;
@@ -116,15 +119,43 @@ static int synthesize(MFM *m,Queue *prev,I32 out[256]) {
         if ((prev->cuts>>i)&1) apply(s,cut);
         if (s->w[0]&1) {
             map[n]=i;
-            active[n++]=prepare(s);
+            active[n]=prepare(s);
+#ifdef MFM_MONITOR
+            /* The delayed owner still supplies this block before a steal. */
+            active[n].muted=(uint8_t)(((m->mask.wt>>i)&1) ||
+                (s->monitor.ch<16 && (m->mask.channels & (1u<<s->monitor.ch))));
+#endif
+            ++n;
         }
     }
     if (gd_block(active,n,m->custom?m->custom->pcm:samples,sizeof samples,-7,out))
         return fail(m,"waveform bounds");
     for (int i=0;i<n;i++) m->slot[map[i]].v=active[i];
+#ifdef MFM_MONITOR
+    /* The old owner contributes through this block even when its slot
+       receives a new attack below. A cut has already reached apply(). */
+    for (int i=0;i<n;i++) {
+        MFMVoice *d=&m->snapshot.voice[map[i]];
+        *d=m->slot[map[i]].monitor;
+        d->level_l=active[i].peak_l;
+        d->level_r=active[i].peak_r;
+        if (d->ch<16) m->wt_started|=1u<<d->ch;
+    }
+    m->snapshot.wt_started=m->wt_started;
+#endif
     for (int i=0;i<prev->n;i++) {
         I16 *p=prev->list[i].p;
         apply(&m->slot[p[1]],p);
+#ifdef MFM_MONITOR
+        MFMVoice *current=&m->slot[p[1]].monitor;
+        const MFMVoice *command=&prev->list[i].monitor;
+        if (p[0]==3) *current=*command;
+        if (p[0]==5) {
+            current->volume=command->volume;
+            current->pan=command->pan;
+        }
+        if (p[0]==6) current->bend=command->bend;
+#endif
     }
     recycle(m);
     return 1;

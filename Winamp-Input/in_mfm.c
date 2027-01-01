@@ -33,6 +33,8 @@ static void report(const char *event, unsigned value) {
         if (n>0) WriteFile(diagnostic,line,(DWORD)n,&wrote,NULL);
     }
 }
+#include "keyboard.h"
+
 /* Optional trim for hosts with boost EQ after the input plugin. Resolve
    beside this DLL, independently of the host's process working directory. */
 static double headroom(void) {
@@ -44,6 +46,7 @@ static double headroom(void) {
     DWORD n=GetModuleFileNameW(module,file,MAX_PATH);
     if (n<5 || n>=MAX_PATH || _wcsicmp(file+n-4,L".dll")) return 1.0;
     memcpy(file+n-4,L".ini",5*sizeof(wchar_t));
+    keyboard_init(module,file);
     UINT db=GetPrivateProfileIntW(L"Playback",L"HeadroomDB",0,file);
     report("headroom",db<=18?db:0);
     return db<=18?pow(10.0,-(double)db/20.):1.0;
@@ -123,8 +126,41 @@ static void file_info(const wchar_t *path,wchar_t *title,int *length) {
     release(&s);
 }
 static void about(HWND parent) {
-    MessageBoxW(parent,L"in_mfm 1.1.1 / C-Player\nMFMP (.mfm, .mfmp)\n44.1 kHz, 16-bit stereo\nProcedural instruments",
-                L"MFM Input 1.1.1",MB_OK|MB_ICONINFORMATION);
+    MessageBoxW(parent,L"in_mfm 1.3.0 / C-Player\nMFMP (.mfm, .mfmp)\n44.1 kHz, 16-bit stereo\nProcedural instruments",
+                L"MFM Input 1.3.0",MB_OK|MB_ICONINFORMATION);
+}
+static void recall_keyboard(HWND parent) {
+    if (!keyboard_enabled && !keyboard_set(1))
+        MessageBoxW(parent,L"已打开监视器，但无法保存插件配置。",L"MFM",MB_OK|MB_ICONWARNING);
+    keyboard_start(TRUE);
+}
+static void configure(HWND parent) {
+    /* In XMPlay both activation of the decoder list and the Config button
+       invoke Config. Only the list keeps focus on a double click. */
+    wchar_t cls[64];
+    HWND focus=GetFocus();
+    if (focus && GetClassNameW(focus,cls,ARRAYSIZE(cls)) && !_wcsicmp(cls,L"SysListView32")) {
+        recall_keyboard(parent);
+        return;
+    }
+    HMENU menu=CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu,MF_STRING,3,L"显示 / 找回 MFM Keyboard");
+    AppendMenuW(menu,MF_STRING | (keyboard_enabled?MF_CHECKED:0),1,
+                L"播放时显示键盘监视器  Keyboard");
+    AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+    AppendMenuW(menu,MF_STRING,2,L"关于 in_mfm 1.3");
+    POINT pt;
+    GetCursorPos(&pt);
+    int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,
+                           pt.x,pt.y,0,parent?parent:mod.hMainWindow,NULL);
+    DestroyMenu(menu);
+    if (cmd==1) {
+        if (!keyboard_set(!keyboard_enabled))
+            MessageBoxW(parent,L"当前会话已切换监视器，但无法保存插件配置。",L"MFM",MB_OK|MB_ICONWARNING);
+        keyboard_start(keyboard_enabled!=0);
+    } else if (cmd==2) about(parent);
+    else if (cmd==3) recall_keyboard(parent);
 }
 static int info_box(const wchar_t *path,HWND parent) {
     wchar_t title[TITLE_CAP], text[384];
@@ -140,7 +176,8 @@ static int info_box(const wchar_t *path,HWND parent) {
 /* Only the decode thread changes the core and this cursor. Retain the
    unconsumed part of each 128-frame block across Winamp's 576-frame writes. */
 typedef struct {
-    uint32_t pos, end;
+    uint32_t pos, end, replay_until;
+    LONG revision;
     short block[2*MFM_FRAMES];
 } Cursor;
 static Level level;
@@ -150,9 +187,13 @@ static Level level;
 static int read_block(Cursor *c) {
     unsigned left=(song.total-c->end)/MFM_FRAMES;
     while (level.ready<AHEAD && level.ready<left) {
-        if (stopping || seek_ms>=0) return 0;
+        if (stopping || seek_ms>=0 || c->revision!=kb_request) return 0;
         unsigned slot=(level.head+level.ready)%AHEAD;
         if (mfm_render(song.core,c->block,level.mix[slot])!=MFM_FRAMES) return -1;
+        uint32_t frame=c->end+level.ready*MFM_FRAMES;
+        /* A remix reuses the same pre-mute snapshots. Do not evict the
+           current screen with the start of a long song during catch-up. */
+        if (frame+MFM_RATE*4>=c->replay_until) keyboard_capture(song.core,frame);
         measure_block(&level,slot);
     }
     if (!level.ready) return -1;
@@ -162,7 +203,7 @@ static int read_block(Cursor *c) {
 
 static int advance(Cursor *c,uint32_t target,short *dest) {
     while (c->pos<target) {
-        if (stopping || seek_ms>=0) return 0;
+        if (stopping || seek_ms>=0 || c->revision!=kb_request) return 0;
         if (c->pos==c->end) {
             int ok=read_block(c);
             if (ok!=1) return ok;
@@ -186,23 +227,52 @@ static unsigned __stdcall decode(void *unused) {
     short pcm[CHUNK*2*2];
     unsigned writes=0, audible=0;
     int failed=0;
+    ULONGLONG next_clock=0;
+    uint32_t resume_frame=0;
     while (!stopping) {
         LONG ms=InterlockedExchange(&seek_ms,-1);
         if (ms>=0) {
-            uint32_t target=ms>=length_ms?song.total:(uint32_t)((uint64_t)ms*MFM_RATE/1000);
+            resume_frame=ms>=length_ms?song.total:(uint32_t)((uint64_t)ms*MFM_RATE/1000);
+            InterlockedExchange(&display_ms,ms);
             out->Flush(ms);
             report("flush",(unsigned)ms);
             InterlockedExchange(&sent_ms,ms);
-            if (target<c.pos) {
-                mfm_close(song.core);
-                song.core=mfm_open(song.data,song.size,NULL);
-                if (!song.core) { failed=1; break; }
-                c.pos=c.end=0;
-                memset(&level,0,sizeof level);
-            }
-            if (advance(&c,target,NULL)<0) { failed=1; break; }
-            continue;
         }
+        /* The loudness lookahead holds three seconds of the old mix.
+           Rebuild from the original bytes, including reverb and gain.
+           Never flush or move the user's playback position on a mute.
+           A newer seek/mask interrupts the replay at a block boundary. */
+        if (resume_frame<c.pos || c.revision!=kb_request) {
+            AcquireSRWLockShared(&kb_lock);
+            MFMMask mask=kb_mask;
+            LONG revision=kb_request;
+            ReleaseSRWLockShared(&kb_lock);
+            MFM *fresh=mfm_open(song.data,song.size,NULL);
+            if (!fresh) { failed=1; break; }
+            mfm_set_mask(fresh,mask);
+            mfm_close(song.core);
+            song.core=fresh;
+            c=(Cursor){0};
+            c.revision=revision;
+            c.replay_until=resume_frame;
+            memset(&level,0,sizeof level);
+        }
+        if (c.pos<resume_frame) {
+            int caught=advance(&c,resume_frame,NULL);
+            if (caught<0) { failed=1; break; }
+            if (!caught) continue;
+        }
+        /* A paused seek to frame zero consumes no samples. Prime the
+           timeline anyway, even after the ring has wrapped. */
+        if (ms==0 && paused && !c.end) {
+            int primed=read_block(&c);
+            if (primed<0) { failed=1; break; }
+            if (!primed) continue;
+            c.end=MFM_FRAMES;
+        }
+        if (c.revision!=kb_request || seek_ms>=0) continue;
+        if (kb_applied!=c.revision) InterlockedExchange(&kb_applied,c.revision);
+        keyboard_clock(out,&next_clock);
         if (paused) { WaitForSingleObject(wake,50); continue; }
         if (c.pos==song.total) {
             out->CanWrite();
@@ -222,7 +292,7 @@ static unsigned __stdcall decode(void *unused) {
         int stamp=millis(c.pos);
         int result=advance(&c,c.pos+count,pcm);
         if (result<0) { failed=1; break; }
-        if (!result || stopping || seek_ms>=0) continue;
+        if (!result || stopping || seek_ms>=0 || c.revision!=kb_request) continue;
         if (count<CHUNK) memset(pcm+2*count,0,(CHUNK-count)*FRAME_BYTES);
         if (mod.SAAddPCMData) mod.SAAddPCMData(pcm,2,16,stamp);
         if (mod.VSAAddPCMData) mod.VSAAddPCMData(pcm,2,16,stamp);
@@ -234,12 +304,20 @@ static unsigned __stdcall decode(void *unused) {
             if (out->Write((char *)pcm,count*FRAME_BYTES)) { failed=1; break; }
             writes++;
         }
+        resume_frame=c.pos;
         InterlockedExchange(&sent_ms,millis(c.pos));
     }
     report("writes",writes);
     report("nonzero",audible);
     report(stopping?"cancel":failed?"error":"eof",c.pos);
-    if (!stopping && mod.hMainWindow) PostMessageW(mod.hMainWindow,WA_EOF,0,0);
+    if (!stopping && mod.hMainWindow) {
+        PostMessageW(mod.hMainWindow,WA_EOF,0,0);
+        /* Some bridges acknowledge EOF before the last output is audible. */
+        while (!failed && !stopping && display_ms<length_ms) {
+            keyboard_clock(out,&next_clock);
+            WaitForSingleObject(wake,10);
+        }
+    }
     return 0;
 }
 
@@ -248,11 +326,7 @@ static int position(void) {
     if (!worker) return 0;
     LONG request=seek_ms;
     if (request>=0) return request;
-    Out_Module *out=mod.outMod;
-    int pos=sent_ms;
-    if (out->GetOutputTime && out->GetWrittenTime)
-        pos+=out->GetOutputTime()-out->GetWrittenTime();
-    return max(0,min(pos,length_ms));
+    return keyboard_time(mod.outMod);
 }
 static void seek(int ms) {
     if (!worker) return;
@@ -296,6 +370,7 @@ static void close_output(void) {
 }
 static void stop(void) {
     if (!worker) return;
+    keyboard_stop();
     InterlockedExchange(&stopping,1);
     SetEvent(wake);
     WaitForSingleObject(worker,INFINITE);
@@ -305,17 +380,23 @@ static void stop(void) {
     close_output();
     report("stop",1);
 }
+static void quit(void) {
+    stop();
+    keyboard_quit();
+}
 static int play(const wchar_t *path) {
     Out_Module *out=mod.outMod;
     if (!out || !out->Open || !out->Close || !out->Write || !out->CanWrite ||
         !out->IsPlaying || !out->Flush || !out->Pause) return 1;
     stop();
-    if (!load(path,&song)) return -1;
+    keyboard_opening(TRUE);
+    if (!load(path,&song)) { keyboard_opening(FALSE); return -1; }
     wake=CreateEventW(NULL,FALSE,FALSE,NULL);
     int latency=wake?out->Open(MFM_RATE,2,16,-1,-1):-1;
     if (latency<0) {
         if (wake) CloseHandle(wake);
         release(&song);
+        keyboard_opening(FALSE);
         return 1;
     }
     stopping=paused=sent_ms=0;
@@ -329,16 +410,18 @@ static int play(const wchar_t *path) {
     if (mod.VSASetInfo) mod.VSASetInfo(MFM_RATE,2);
     volume(-666); /* Winamp output initialization sentinel */
     report("play",song.total);
+    keyboard_begin(length_ms);
     worker=(HANDLE)_beginthreadex(NULL,0,decode,NULL,0,NULL);
-    if (!worker) { close_output(); return 1; }
+    if (!worker) { keyboard_stop(); close_output(); return 1; }
+    keyboard_start(FALSE);
     return 0;
 }
 
 static In_Module mod={
-    .version=INPUT_VERSION, .description="MFMP Input v1.1.1 (procedural)",
+    .version=INPUT_VERSION, .description="MFMP Input v1.3.0 (procedural)",
     .FileExtensions="mfm;mfmp\0MFMP audio (*.mfm;*.mfmp)\0",
     .is_seekable=1, .UsesOutputPlug=1,
-    .Config=about, .About=about, .Init=init, .Quit=stop,
+    .Config=configure, .About=about, .Init=init, .Quit=quit,
     .GetFileInfo=file_info, .InfoBox=info_box, .IsOurFile=probe, .Play=play,
     .Pause=pause_play, .UnPause=resume, .IsPaused=is_paused, .Stop=stop,
     .GetLength=length, .GetOutputTime=position, .SetOutputTime=seek,

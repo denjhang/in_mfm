@@ -2,7 +2,7 @@
 
 A standalone x86 input plugin for MFMP ringtones, tested with XMPlay 4.0.0.1. The release needs only one DLL.
 
-[下载 Windows x86 版](https://github.com/denjhang/in_mfm/releases/download/v1.1.1/in_mfm-v1.1.1-x86.zip) · [单独下载 DLL](https://github.com/denjhang/in_mfm/releases/download/v1.1.1/in_mfm.dll) · [版本与校验值](https://github.com/denjhang/in_mfm/releases/tag/v1.1.1)
+[下载 Windows x86 版](https://github.com/denjhang/in_mfm/releases/download/v1.3.0/in_mfm-v1.3.0-x86.zip) · [单独下载 DLL](https://github.com/denjhang/in_mfm/releases/download/v1.3.0/in_mfm.dll) · [SHA-256 校验值](https://github.com/denjhang/in_mfm/releases/download/v1.3.0/SHA256SUMS.txt) · [更新说明](https://github.com/denjhang/in_mfm/releases/tag/v1.3.0)
 
 ## 在 XMPlay 播放 MFM
 
@@ -11,6 +11,17 @@ A standalone x86 input plugin for MFMP ringtones, tested with XMPlay 4.0.0.1. Th
 3. 首次使用请先调低音量。重新启动 XMPlay，拖入本地 `.mfm` 或 `.mfmp` 文件。插件会自动调整响度，播放器仍控制最终音量和声像。
 
 卸载时退出播放器并移走这个 DLL 即可。插件使用 Winamp 2 输入接口，支持中文文件名、暂停、前后定位和曲终切换。目前只实测了 32 位 XMPlay，其他宿主的兼容性待验证。
+
+### v1.3.0 键盘监视器
+
+播放 MFM 时会自动打开 **MFM Keyboard**。窗口使用内置像素字形和 Windows GDI，支持缩放、置顶和最小化。
+
+- 点击左上角的 `CHANNEL` 或 `SLOT` 切换视图。默认按逻辑通道同时显示和弦和乐器名，N 表示活跃槽数。GM 名称按程序号标注，曲内自定义音色、特殊库与 ADPCM 分别标识。物理视图列出各槽的通道、音色库、音色号、力度和声像。每页最多 16 行。
+- 左键屏蔽一行，第二行的 `CH` 反转全部，先屏蔽目标再反转即可独奏。右键全部恢复。切换视图保留当前声音，在新视图首次操作屏蔽时替换原选择。换曲和关窗清除屏蔽。长曲后段重新混音可能有短暂延迟。
+- 点击行号旁的 `+` 固定查看详情，底部 `+ DETAIL` 跟随有声行。`ALL / LIVE` 切换全部或仅看发声行。`PIN` 置顶。
+- 关闭监视器后播放继续。要找回窗口，在 XMPlay 齿轮 → Decoders 里双击 **MFMP Input**，或者选中后使用 Config → 显示 / 找回 MFM Keyboard。DLL 旁 `in_mfm.ini` 的 `[Playback]` 下保存自动打开开关 `Keyboard` 和视图选择 `View`。`View=0` 为逻辑通道，`View=1` 为物理槽。
+
+64 个波表槽和 4 个采样槽属于软件解码器。一个音符可能使用两个槽。电平显示屏蔽前的每槽峰值，按宿主播放位置选取约 20 毫秒的记录。
 
 ### 均衡器与破音
 
@@ -30,11 +41,11 @@ HeadroomDB=10
 - 支持最多 1 MiB、4 轨、1 组采样列表和 1 组自定义音色的已知布局。尚未支持 `exta` 至 `extc` 扩展。遇到无法识别的命令可能拒绝播放。
 - [播放端](Winamp-Input/level.h)从 32 位混音估算响度，使用最多约 2.97 秒的前瞻、双声道联动增益和峰值限制。回退时从内存副本重建合成状态，长曲定位可能需要稍等。
 
-## v1.1.1 验证
+## v1.3.0 验证
 
 使用默认余量 0 dB，用独立宿主抓取插件实际输出，在播放器效果和系统音量之前测量。按输入 SHA-256 去重，572 份全部有非零输出，总计 333,590,272 帧。另用重建的 DLL 连续复用插件实例，572 份 PCM 的 SHA-256 全部与首轮一致。[逐文件结果](tests/levels.csv)只含摘要与测量值。
 
-对应的 [DLL 校验值](tests/dll.sha256) 为 `c28a64815a26f5bd0d3902c71e17d1ff406b9f566537f27fda88292c59856a7b`。
+未屏蔽声部时，572 份 PCM 摘要与 v1.1.1 一致。双通道测试中，独奏 PCM 与单独渲染对应通道的结果逐字节一致。[v1.3.0 DLL 的 SHA-256](tests/dll.sha256) 为 `080cb663dfc485d0391f940a33e45ba2cf9ab68d56f9e506aecc7b631db407ba`。
 
 | 样本 | 数量 | 响度中位数 | 最高真峰值 | 满幅样本数 |
 | --- | ---: | ---: | ---: | ---: |

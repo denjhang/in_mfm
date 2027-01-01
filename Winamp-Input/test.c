@@ -69,6 +69,7 @@ static int eof(HWND window) {
 typedef In_Module *(__cdecl *Entry)(void);
 
 int main(void) {
+    SetEnvironmentVariableW(L"IN_MFM_NO_UI",L"1");
     HMODULE dll=LoadLibraryW(L".\\in_mfm.dll");
     CHECK(dll);
     union { FARPROC raw; Entry entry; } fn;

@@ -6,7 +6,7 @@ import argparse
 import csv
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.1.1'
+VERSION = '1.3.0'
 
 
 def package(out):

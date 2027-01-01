@@ -55,6 +55,10 @@ static int decode_wave(MFM *m,Wave *w,Resampler *res) {
     int capacity=(int)(((I64)length*44100)/hz)+2;
     w->channels=channels;
     w->bandwidth=type?channels*(32000/factor):0;
+#ifdef MFM_MONITOR
+    w->source_rate=hz/factor;
+    w->source_bits=bits;
+#endif
     w->data=malloc((size_t)capacity*channels*sizeof(int));
     if (!w->data) return fail(m,"wave allocation failed");
     /* Carry the 32 kHz resampler state across 02/03 loads only. */

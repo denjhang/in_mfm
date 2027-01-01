@@ -16,7 +16,18 @@ static I32 guard_bus(I64 v) {
 typedef struct Voice {
     I32 base, phase, end, loop, step, gain, ramp;
     I32 low, band, cutoff, damping, mode, left, right;
+#ifdef MFM_MONITOR
+    uint16_t peak_l,peak_r;
+    uint8_t muted;
+#endif
 } Voice;
+
+#ifdef MFM_MONITOR
+static void monitor_peak(uint16_t *peak,I64 sample) {
+    I64 magnitude=sample<0?-sample:sample;
+    if (magnitude>*peak) *peak=(uint16_t)(magnitude>65535?65535:magnitude);
+}
+#endif
 
 /* The target uses signed right shifts and low-bit narrowing for these fixed widths.
    Perform the phase additions in unsigned arithmetic for explicit wraparound. */
@@ -26,6 +37,9 @@ static int gd_block(Voice *voices, int count, const signed char *waveform,
     if (count < 0 || count > 64 || size < 2 || shift > 0 || shift < -32) return 1;
     for (int i = 0; i < count; ++i) {
         Voice v = voices[i];
+#ifdef MFM_MONITOR
+        v.peak_l=v.peak_r=0;
+#endif
         if (v.base < 0 || v.base > 65535 || v.mode < 0 || v.mode > 3) return 2;
         for (int j = 0; j < 256; j += 2) {
             I32 addr = v.base * 4 + (v.phase >> 16);
@@ -44,10 +58,20 @@ static int gd_block(Voice *voices, int count, const signed char *waveform,
             /* Combine gain and pan before quantization. The old 16-bit
                bus could reverse polarity before the limiter saw a peak. */
             I64 value = (I64)filtered * v.gain;
+#ifdef MFM_MONITOR
+            monitor_peak(&v.peak_l,(value*v.left)>>(25-shift));
+            monitor_peak(&v.peak_r,(value*v.right)>>(25-shift));
+            if (v.muted) continue;
+#endif
             sums[j] += value * v.left;
             sums[j+1] += value * v.right;
 #else
             I32 value = (I32)(((I64)filtered * (v.gain >> 7)) >> 12);
+#ifdef MFM_MONITOR
+            monitor_peak(&v.peak_l,((I32)((I64)value*v.left)>>1)>>(5-shift));
+            monitor_peak(&v.peak_r,((I32)((I64)value*v.right)>>1)>>(5-shift));
+            if (v.muted) continue;
+#endif
             sums[j] += (I32)((I64)value * v.left) >> 1;
             sums[j+1] += (I32)((I64)value * v.right) >> 1;
 #endif
